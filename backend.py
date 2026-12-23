@@ -15,6 +15,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from langchain_core.messages import (
     AnyMessage,
@@ -27,13 +28,10 @@ from tools.tavily_tool import tavily_search
 from tools.flight_tool import search_flights
 
 
-def get_database_url():
+def get_database_url() -> str | None:
     database_url = os.getenv("DATABASE_URL")
-
     if not database_url:
-        raise ValueError(
-            "DATABASE_URL is missing. Please add your Render PostgreSQL External Database URL to .env"
-        )
+        return None
 
     if "sslmode=" not in database_url:
         separator = "&" if "?" in database_url else "?"
@@ -205,18 +203,20 @@ graph.add_edge("final_agent", END)
 
 
 # =========================
-# PostgreSQL Checkpointer
+# Checkpointer (PostgreSQL with MemorySaver fallback)
 # =========================
 DATABASE_URL = get_database_url()
 
-_conn = psycopg.connect(
-    DATABASE_URL,
-    autocommit=True,
-    row_factory=dict_row
-)
-
-checkpointer = PostgresSaver(_conn)
-checkpointer.setup()
+if DATABASE_URL:
+    _conn = psycopg.connect(
+        DATABASE_URL,
+        autocommit=True,
+        row_factory=dict_row
+    )
+    checkpointer = PostgresSaver(_conn)
+    checkpointer.setup()
+else:
+    checkpointer = MemorySaver()
 
 travel_graph = graph.compile(checkpointer=checkpointer)
 
@@ -259,4 +259,92 @@ def run_travel_agent(user_input: str, thread_id: str | None = None):
         "hotel_results": result.get("hotel_results", ""),
         "itinerary": result.get("itinerary", ""),
         "llm_calls": result.get("llm_calls", 0),
+    }
+
+
+def stream_travel_agent(user_input: str, thread_id: str | None = None):
+    """Yield node-by-node progress updates and the final response for SSE streaming."""
+    if not thread_id:
+        thread_id = f"user_{uuid.uuid4().hex}"
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id
+        }
+    }
+
+    initial_state = {
+        "messages": [HumanMessage(content=user_input)],
+        "user_query": user_input,
+        "flight_results": "",
+        "hotel_results": "",
+        "itinerary": "",
+        "llm_calls": 0,
+    }
+
+    accumulated = dict(initial_state)
+    for update in travel_graph.stream(initial_state, config=config, stream_mode="updates"):
+        for node_name, node_state in update.items():
+            if "messages" in node_state:
+                accumulated["messages"] = accumulated.get("messages", []) + node_state["messages"]
+            for key in ("flight_results", "hotel_results", "itinerary", "llm_calls"):
+                if key in node_state:
+                    accumulated[key] = node_state[key]
+            yield {
+                "event": "progress",
+                "node": node_name,
+                "thread_id": thread_id,
+                "llm_calls": accumulated.get("llm_calls", 0),
+            }
+
+    final_answer = accumulated["messages"][-1].content if accumulated.get("messages") else ""
+    yield {
+        "event": "complete",
+        "thread_id": thread_id,
+        "answer": final_answer,
+        "flight_results": accumulated.get("flight_results", ""),
+        "hotel_results": accumulated.get("hotel_results", ""),
+        "itinerary": accumulated.get("itinerary", ""),
+        "llm_calls": accumulated.get("llm_calls", 0),
+    }
+
+
+def stream_travel_agent(user_input: str, thread_id: str | None = None):
+    """Yield per-node progress updates from the LangGraph workflow."""
+    if not thread_id:
+        thread_id = f"user_{uuid.uuid4().hex}"
+
+    config = {"configurable": {"thread_id": thread_id}}
+    initial_state = {
+        "messages": [HumanMessage(content=user_input)],
+        "user_query": user_input,
+        "flight_results": "",
+        "hotel_results": "",
+        "itinerary": "",
+        "llm_calls": 0,
+    }
+
+    yield {"event": "start", "thread_id": thread_id}
+
+    final_state: dict = dict(initial_state)
+    for update in travel_graph.stream(initial_state, config=config, stream_mode="updates"):
+        for node_name, node_output in update.items():
+            final_state.update(node_output)
+            yield {
+                "event": "node_complete",
+                "node": node_name,
+                "thread_id": thread_id,
+                "llm_calls": final_state.get("llm_calls", 0),
+            }
+
+    messages = final_state.get("messages", [])
+    final_answer = messages[-1].content if messages else ""
+    yield {
+        "event": "complete",
+        "thread_id": thread_id,
+        "answer": final_answer,
+        "flight_results": final_state.get("flight_results", ""),
+        "hotel_results": final_state.get("hotel_results", ""),
+        "itinerary": final_state.get("itinerary", ""),
+        "llm_calls": final_state.get("llm_calls", 0),
     }

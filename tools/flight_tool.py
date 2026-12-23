@@ -1,10 +1,12 @@
-import os 
-import re 
+import os
+import re
+import time
 import certifi
 import airportsdata
 import pycountry
 import requests
 from dotenv import load_dotenv
+from tools.tavily_tool import tavily_search
 
 load_dotenv()
 
@@ -466,15 +468,32 @@ Arrival:
 """.strip()
 
 
-def search_flights(query: str, limit: int = 10):
-    if not API_KEY:
-        return (
-            "Flight API error: AVIATIONSTACK_API_KEY is missing.\n"
-            "Please add this in your .env file:\n"
-            "AVIATIONSTACK_API_KEY=your_api_key_here"
-        )
+_FLIGHT_CACHE: dict[tuple[str | None, str | None, int], tuple[float, str]] = {}
+_FLIGHT_CACHE_TTL_SEC = 900  # 15 minutes
 
+
+def _fallback_flight_search(query: str, dep_iata: str | None, arr_iata: str | None, reason: str) -> str:
+    route_desc = f"{dep_iata or ''} to {arr_iata or ''}".strip()
+    search_q = f"flights {route_desc} airlines duration".strip() if route_desc != "to" else f"flights {query}"
+    try:
+        web_results = tavily_search(search_q)
+        return (
+            f"Live AviationStack data unavailable ({reason}). Showing web flight options:\n\n"
+            f"{web_results}"
+        )
+    except Exception:
+        return f"Flight API unavailable ({reason})."
+
+
+def search_flights(query: str, limit: int = 10):
     dep_iata, arr_iata = parse_route(query)
+    cache_key = (dep_iata, arr_iata, limit)
+    cached = _FLIGHT_CACHE.get(cache_key)
+    if cached and (time.time() - cached[0]) < _FLIGHT_CACHE_TTL_SEC:
+        return cached[1]
+
+    if not API_KEY:
+        return _fallback_flight_search(query, dep_iata, arr_iata, "AVIATIONSTACK_API_KEY is missing")
 
     params = {
         "access_key": API_KEY,
@@ -491,17 +510,14 @@ def search_flights(query: str, limit: int = 10):
         response = requests.get(BASE_URL, params=params, timeout=30)
         data = response.json()
     except requests.exceptions.RequestException as e:
-        return f"Flight API request failed: {e}"
+        return _fallback_flight_search(query, dep_iata, arr_iata, f"request failed: {e}")
     except ValueError:
-        return "Flight API returned invalid JSON."
+        return _fallback_flight_search(query, dep_iata, arr_iata, "invalid JSON response")
 
     if "error" in data:
         error = data["error"]
-        return (
-            "Flight API error:\n"
-            f"Code: {error.get('code', 'Unknown')}\n"
-            f"Message: {error.get('message', 'Unknown error')}"
-        )
+        msg = f"Code {error.get('code', 'Unknown')}: {error.get('message', 'Unknown error')}"
+        return _fallback_flight_search(query, dep_iata, arr_iata, msg)
 
     flight_data = data.get("data", [])
 
@@ -532,7 +548,9 @@ def search_flights(query: str, limit: int = 10):
 
     formatted_flights = [format_flight(flight) for flight in flight_data[:limit]]
 
-    return f"{route_info}\n\n" + "\n\n---\n\n".join(formatted_flights)
+    result = f"{route_info}\n\n" + "\n\n---\n\n".join(formatted_flights)
+    _FLIGHT_CACHE[cache_key] = (time.time(), result)
+    return result
 
 
 if __name__ == "__main__":
